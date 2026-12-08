@@ -1963,7 +1963,8 @@ if (document.readyState === "loading") {
   init();
 }
 
-/* ===== FIREBASE SYNC KE ADMIN ===== */
+/* ===== FIREBASE SYNC KE ADMIN (DUA ARAH) =====
+   Kirim data seperti biasa + AMBIL semua kasir dan transaksi dari semua perangkat. */
 (function () {
   var firebaseConfig = {
     apiKey: "AIzaSyBsuzh2qcC_0yUng9MNAztpnet5fUJrRqw",
@@ -1977,7 +1978,7 @@ if (document.readyState === "loading") {
   var SYNC_KEY = "durian_pos_v3_firebase_synced";
   var BASE = "https://www.gstatic.com/firebasejs/10.12.2/";
   var SDK = ["firebase-app-compat.js", "firebase-database-compat.js", "firebase-auth-compat.js"];
-  var fdb = null, fauth = null, running = false, again = false, timer = null;
+  var fdb = null, fauth = null, running = false, again = false, timer = null, listening = false;
 
   function fk(v) {
     var s = String(v === undefined || v === null || v === "" ? "-" : v).replace(/[.$#\[\]\/]/g, "_");
@@ -1994,13 +1995,23 @@ if (document.readyState === "loading") {
     });
   }
 
+  function signedIn() {
+    return fauth.currentUser ? Promise.resolve() : fauth.signInAnonymously();
+  }
+
+  function errText(e) {
+    return (e && (e.code || e.message)) || "tidak diketahui";
+  }
+
+  /* ---------- KIRIM ---------- */
+
   function sync() {
     if (!fdb) return;
     if (running) { again = true; return; }
     if (navigator.onLine === false) return;
     running = true;
 
-    (fauth.currentUser ? Promise.resolve() : fauth.signInAnonymously()).then(function () {
+    signedIn().then(function () {
       var synced = loadData(SYNC_KEY, {});
       if (!synced || typeof synced !== "object") synced = {};
       var current = {}, upd = {};
@@ -2027,7 +2038,7 @@ if (document.readyState === "loading") {
       return fdb.ref().update(upd).then(function () { writeData(SYNC_KEY, current); });
     }).catch(function (e) {
       console.warn("Sinkron Firebase gagal:", e && e.message ? e.message : e);
-      toast("Sinkron gagal: " + ((e && (e.code || e.message)) || "tidak diketahui"));
+      toast("Sinkron gagal: " + errText(e));
     }).then(function () {
       running = false;
       if (again) { again = false; schedule(); }
@@ -2038,6 +2049,111 @@ if (document.readyState === "loading") {
     clearTimeout(timer);
     timer = setTimeout(sync, 400);
   }
+
+  /* ---------- AMBIL (BARU): semua kasir & transaksi dari semua perangkat ---------- */
+
+  function refreshUI() {
+    try {
+      renderCashiers();
+      renderSummary();
+      renderHistory();
+      if (!$("pageIncome").classList.contains("hidden")) renderIncome();
+    } catch (e) { /* abaikan */ }
+  }
+
+  function mergeProfil(remote) {
+    var names = {}, count = 0, changed = false;
+
+    Object.keys(remote).forEach(function (k) {
+      var r = remote[k];
+      if (!r || typeof r !== "object") return;
+      var name = up(r.nama || k);
+      if (!name) return;
+      names[fk(name)] = 1;
+      count++;
+      if (cashiers.indexOf(name) < 0) { cashiers.push(name); changed = true; }
+      if (r.area && !cashierAreas[name]) { cashierAreas[name] = up(r.area); changed = true; }
+    });
+
+    /* kasir yang dihapus dari perangkat lain ikut hilang di sini */
+    if (count > 0) {
+      var synced = loadData(SYNC_KEY, {});
+      var keep = cashiers.filter(function (c) {
+        var key = fk(c);
+        return names[key] || !(synced && synced["profil/" + key]);
+      });
+      if (keep.length !== cashiers.length) { cashiers = keep; changed = true; }
+    }
+
+    if (!changed) return;
+    if (saveData()) refreshUI();
+  }
+
+  function mergeKasir(remote) {
+    var synced = loadData(SYNC_KEY, {});
+    if (!synced || typeof synced !== "object") synced = {};
+
+    var have = {};
+    transactions.forEach(function (t) {
+      if (t && typeof t === "object") have[fk(t.cashier) + "/" + fk(t.id)] = 1;
+    });
+
+    var present = {}, changed = false, marked = false;
+
+    Object.keys(remote).forEach(function (ck) {
+      var group = remote[ck];
+      if (!group || typeof group !== "object") return;
+      Object.keys(group).forEach(function (id) {
+        var t = group[id];
+        if (!t || typeof t !== "object") return;
+        var key = ck + "/" + id;
+        var path = "kasir/" + key;
+        present[path] = 1;
+        if (!have[key]) {
+          if (t.cashier) t.cashier = up(t.cashier);
+          if (t.area) t.area = up(t.area);
+          if (t.description) t.description = up(t.description);
+          transactions.push(t);
+          have[key] = 1;
+          changed = true;
+        }
+        if (!synced[path]) { synced[path] = 1; marked = true; }
+      });
+    });
+
+    /* transaksi yang dihapus di perangkat kasir ikut hilang di admin */
+    if (Object.keys(present).length) {
+      var before = transactions.length;
+      transactions = transactions.filter(function (t) {
+        if (!t || typeof t !== "object") return false;
+        var p = "kasir/" + fk(t.cashier) + "/" + fk(t.id);
+        return present[p] || !synced[p];
+      });
+      if (transactions.length !== before) changed = true;
+    }
+
+    if (marked) { try { writeData(SYNC_KEY, synced); } catch (e) { /* abaikan */ } }
+    if (!changed) return;
+    if (saveData()) refreshUI();
+  }
+
+  function listen() {
+    if (listening || !fdb) return;
+    signedIn().then(function () {
+      if (listening) return;
+      listening = true;
+      var onErr = function (e) {
+        listening = false;
+        toast("Gagal membaca data kasir: " + errText(e));
+      };
+      fdb.ref("profil").on("value", function (snap) { mergeProfil(snap.val() || {}); }, onErr);
+      fdb.ref("kasir").on("value", function (snap) { mergeKasir(snap.val() || {}); }, onErr);
+    }).catch(function (e) {
+      console.warn("Gagal login Firebase:", e && e.message ? e.message : e);
+    });
+  }
+
+  /* ---------- MULAI ---------- */
 
   function start() {
     firebase.initializeApp(firebaseConfig);
@@ -2051,9 +2167,10 @@ if (document.readyState === "loading") {
       return ok;
     };
 
-    window.addEventListener("online", schedule);
+    window.addEventListener("online", function () { schedule(); listen(); });
     document.addEventListener("visibilitychange", function () { if (!document.hidden) schedule(); });
     schedule();
+    listen();
   }
 
   SDK.reduce(function (p, f) {
